@@ -188,7 +188,37 @@ public class MainActivity extends Activity {
         hostBtn=button("START OFFLINE HOST");rescanBtn=button("SEARCH OFFLINE DEVICES");onlineBtn=button("🌐 ONLINE MODE (INTERNET)");bellBtn=button("🔔 SCHOOL BELL");talkBtn=button("HOLD TO TALK");handsFreeBtn=button("🎙 HANDS-FREE: OFF");stopBtn=button("DISCONNECT");
         root.addView(hostBtn,params());root.addView(rescanBtn,params());
         relayHostInput=new EditText(this);relayHostInput.setSingleLine(true);relayHostInput.setHint("Main Host IP (e.g. 192.168.43.1)");relayHostInput.setInputType(android.text.InputType.TYPE_CLASS_PHONE);relayHostInput.setTextColor(Color.WHITE);relayHostInput.setHintTextColor(Color.LTGRAY);relayHostInput.setBackgroundTintList(android.content.res.ColorStateList.valueOf(Color.rgb(117,209,255)));root.addView(relayHostInput,params());
-        relayBtn=button("📡 START WI-FI RELAY MODE");root.addView(relayBtn,params());root.addView(onlineBtn,params());
+        relayBtn=button("📡 START WI-FI RELAY MODE");root.addView(relayBtn,params());
+
+        // Bluetooth upstream relay controls: use a paired upstream Host/Relay MAC.
+        TextView btRelayTitle=section("Bluetooth Multi-Hop Relay");root.addView(btRelayTitle);
+        relayBluetoothInput=new EditText(this);
+        relayBluetoothInput.setSingleLine(true);
+        relayBluetoothInput.setHint("Upstream Bluetooth MAC (AA:BB:CC:DD:EE:FF)");
+        relayBluetoothInput.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS);
+        relayBluetoothInput.setTextColor(Color.WHITE);
+        relayBluetoothInput.setHintTextColor(Color.LTGRAY);
+        relayBluetoothInput.setBackgroundTintList(android.content.res.ColorStateList.valueOf(Color.rgb(117,209,255)));
+        relayBluetoothInput.setText(getPreferences(0).getString("relayBluetoothMac", ""));
+        root.addView(relayBluetoothInput,params());
+        bluetoothRelayBtn=button("🔵 START BLUETOOTH RELAY");
+        root.addView(bluetoothRelayBtn,params());
+        Button hotspotSettingsBtn=button("📶 OPEN HOTSPOT SETTINGS");
+        root.addView(hotspotSettingsBtn,params());
+        hotspotSettingsBtn.setOnClickListener(v->{
+            try { startActivity(new Intent(android.provider.Settings.ACTION_TETHER_SETTINGS)); }
+            catch(Exception e) { try { startActivity(new Intent(android.provider.Settings.ACTION_WIFI_SETTINGS)); }
+                catch(Exception ignored) { setStatus("Hotspot Settings खोल्न सकेन। फोनको Settings बाट Hotspot खोल्नुहोस्।"); } }
+        });
+        bluetoothRelayBtn.setOnClickListener(v->{
+            String mac=relayBluetoothInput.getText().toString().trim().toUpperCase(Locale.US);
+            if(!mac.matches("(?i)^([0-9A-F]{2}:){5}[0-9A-F]{2}$")){
+                setStatus("सही Bluetooth MAC राख्नुहोस् (AA:BB:CC:DD:EE:FF)।");return;
+            }
+            getPreferences(0).edit().putString("relayBluetoothMac",mac).apply();
+            startBluetoothRelay(mac);
+        });
+        root.addView(onlineBtn,params());
         root.addView(bellBtn,params());
         musicBtn=button("🎵 HOLD TO SHARE MUSIC PLAYER AUDIO");
         videoBtn=button("📹 LOCAL VIDEO CALL (HOTSPOT/Wi-Fi)");
@@ -224,12 +254,6 @@ public class MainActivity extends Activity {
         scroll.addView(root);setContentView(scroll);
         hostBtn.setOnClickListener(v->startHost());
         relayBtn.setOnClickListener(v->{String ip=relayHostInput.getText().toString().trim();if(ip.isEmpty()){setStatus("Relay सुरु गर्न Main Host को IP लेख्नुहोस्।");return;}startRelay(ip);});
-        // Bluetooth relay controls are not currently rendered in this UI.
-        // Never dereference the optional controls during startup; otherwise the app
-        // crashes immediately after the splash screen with a NullPointerException.
-        if (bluetoothRelayBtn != null && relayBluetoothInput != null) {
-            bluetoothRelayBtn.setOnClickListener(v->{String mac=relayBluetoothInput.getText().toString().trim();if(mac.isEmpty()){setStatus("पहिले Main Host को Bluetooth MAC address राख्नुहोस् र दुवै फोन Pair गर्नुहोस्।");return;}startBluetoothRelay(mac);});
-        }
         rescanBtn.setOnClickListener(v->{renderLists();startBluetoothScan();setStatus("Searching again…");});
         stopBtn.setOnClickListener(v->disconnectAll());
         nameBtn.setOnClickListener(v->{String n=nameInput.getText().toString().trim();if(n.isEmpty()){setStatus("Please enter a name.");return;}deviceName=n;getPreferences(0).edit().putString("deviceName",n).apply();setStatus("Name saved: "+deviceName);if(hosting)setStatus("Name saved. Restart HOST so others see the updated name.");});
