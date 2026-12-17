@@ -60,6 +60,11 @@ public class MainActivity extends Activity {
     LinearLayout wifiList, btList;
     volatile boolean hosting=false, connected=false, talking=false, handsFree=false, running=true, connecting=false;
     ServerSocket serverSocket;
+    // Phase 2: TCP video proxy for Wi-Fi relay nodes. Video bytes are forwarded
+    // unchanged between the downstream caller and the upstream Host.
+    static final int VIDEO_RELAY_PORT=45456;
+    volatile ServerSocket videoRelayServerSocket;
+    volatile Client videoRequester;
     final List<Client> clients=new CopyOnWriteArrayList<>();
     Socket clientSocket;
     DataOutputStream clientOut;
@@ -363,6 +368,8 @@ public class MainActivity extends Activity {
                 while((serverSocket==null||!serverSocket.isBound())&&System.currentTimeMillis()<deadline)Thread.sleep(100);
                 if(serverSocket==null||!serverSocket.isBound())throw new IOException("Local relay listener did not start");
                 Socket upstream=new Socket();upstream.connect(new InetSocketAddress(upstreamIp,AUDIO_PORT),7000);upstream.setTcpNoDelay(true);upstream.setKeepAlive(true);
+                connectedHostIp=upstreamIp;
+                startVideoRelayProxy(upstreamIp);
                 clientSocket=upstream;clientOut=new DataOutputStream(new BufferedOutputStream(upstream.getOutputStream()));
                 setStatus("Relay connected to Main Host. Other phones can connect to this phone's hotspot/IP.");
                 readServer(upstream);
@@ -399,23 +406,47 @@ public class MainActivity extends Activity {
         try{BluetoothDevice device=btAdapter.getRemoteDevice(mac);if(device.getBondState()!=BluetoothDevice.BOND_BONDED){setStatus("पहिले Android Bluetooth Settings मा Main Host सँग Pair गर्नुहोस्।");return;} }catch(Exception e){setStatus("Bluetooth MAC address गलत छ वा Device Pair भएको छैन।");return;}
         relayMode=true;startHost();runOnUiThread(()->{bluetoothRelayBtn.setEnabled(false);relayBtn.setEnabled(false);hostBtn.setEnabled(false);role.setText("BLUETOOTH RELAY • "+mac);});
         new Thread(()->{
+            long retryDelay=1000;
             try{
-                long deadline=System.currentTimeMillis()+7000;while((bluetoothServerSocket==null)&&System.currentTimeMillis()<deadline)Thread.sleep(100);
-                BluetoothDevice device=btAdapter.getRemoteDevice(mac);if(btAdapter.isDiscovering())btAdapter.cancelDiscovery();
-                BluetoothSocket socket=device.createRfcommSocketToServiceRecord(RELAY_BT_UUID);socket.connect();bluetoothUpstreamSocket=socket;bluetoothUpstreamOut=new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
-                setStatus("Bluetooth upstream connected. Downstream phones can join this relay over Wi-Fi/Hotspot.");readBluetoothUpstream(socket);
-            }catch(Exception e){setStatus("Bluetooth Relay connect failed: "+(e.getMessage()==null?"Pair both phones and retry":e.getMessage()));disconnectAll();}
+                long deadline=System.currentTimeMillis()+7000;
+                while(relayMode&&(bluetoothServerSocket==null)&&System.currentTimeMillis()<deadline)Thread.sleep(100);
+                while(relayMode){
+                    BluetoothSocket socket=null;
+                    try{
+                        BluetoothDevice device=btAdapter.getRemoteDevice(mac);
+                        if(btAdapter.isDiscovering())btAdapter.cancelDiscovery();
+                        socket=device.createRfcommSocketToServiceRecord(RELAY_BT_UUID);
+                        socket.connect();
+                        if(!relayMode){try{socket.close();}catch(Exception ignored){}break;}
+                        bluetoothUpstreamSocket=socket;
+                        bluetoothUpstreamOut=new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
+                        retryDelay=1000;
+                        setStatus("Bluetooth upstream connected. Audio relay active; downstream phones can join over Wi-Fi/Hotspot.");
+                        readBluetoothUpstream(socket);
+                    }catch(Exception e){
+                        if(relayMode)setStatus("Bluetooth link lost; reconnecting in "+(retryDelay/1000)+" sec. "+(e.getMessage()==null?"":e.getMessage()));
+                    }finally{
+                        bluetoothUpstreamOut=null;
+                        if(bluetoothUpstreamSocket==socket)bluetoothUpstreamSocket=null;
+                        if(socket!=null)try{socket.close();}catch(Exception ignored){}
+                    }
+                    if(relayMode){Thread.sleep(retryDelay);retryDelay=Math.min(retryDelay*2,15000);}
+                }
+            }catch(InterruptedException e){Thread.currentThread().interrupt();}
+            catch(Exception e){if(relayMode)setStatus("Bluetooth Relay stopped: "+e.getMessage());}
         },"bluetooth-relay-upstream").start();
     }
     void readBluetoothUpstream(BluetoothSocket socket){
         try(DataInputStream in=new DataInputStream(new BufferedInputStream(socket.getInputStream()))){
             while(relayMode&&socket.isConnected()){
-                int type=in.readUnsignedByte(),len=in.readInt();if(len<0||len>8192)break;byte[] data=new byte[len];in.readFully(data);
+                int type=in.readUnsignedByte(),len=in.readInt();
+                if(len<0||len>8192)throw new IOException("Invalid Bluetooth relay packet length");
+                byte[] data=new byte[len];in.readFully(data);
                 if(type==1){play(data);for(Client downstream:clients)downstream.send(type,data);for(BluetoothClient downstream:bluetoothClients)downstream.send(type,data);}
                 else if(type==2){startSchoolBellLocal();for(Client d:clients)d.send(type,new byte[]{1});for(BluetoothClient d:bluetoothClients)d.send(type,new byte[]{1});}
                 else if(type==3){stopSchoolBellLocal();for(Client d:clients)d.send(type,new byte[]{1});for(BluetoothClient d:bluetoothClients)d.send(type,new byte[]{1});}
             }
-        }catch(Exception ignored){}finally{if(relayMode){setStatus("Bluetooth upstream disconnected.");disconnectAll();}}
+        }catch(Exception ignored){if(relayMode)setStatus("Bluetooth upstream disconnected; attempting automatic reconnect.");}
     }
 
     void sendUpstream(int type,byte[] data){
@@ -572,8 +603,16 @@ public class MainActivity extends Activity {
                     for(Client other:clients)other.send(3,new byte[]{1});for(BluetoothClient other:bluetoothClients)other.send(3,new byte[]{1});
                     if(relayMode)sendUpstream(3,new byte[]{1});
                 }
+                else if(type==4 && relayMode){
+                    // Remember the exact downstream phone so Host acceptance returns to it.
+                    videoRequester=c;
+                    if(clientOut!=null){
+                        try{synchronized(writeLock){clientOut.writeByte(4);clientOut.writeInt(data.length);clientOut.write(data);clientOut.flush();}}
+                        catch(Exception e){setStatus("Video request could not reach Main Host.");}
+                    }
+                }
                 else if(type==4){
-                    // A connected phone is requesting a video call. Notify the host UI.
+                    // A connected phone (including one behind a Wi-Fi relay) is requesting video.
                     runOnUiThread(() -> showIncomingVideoInvite(c));
                 }
             }
@@ -582,13 +621,70 @@ public class MainActivity extends Activity {
     void readServer(Socket s){
         try(DataInputStream in=new DataInputStream(new BufferedInputStream(s.getInputStream()))){
             while(connected&&!s.isClosed()){
-                int type=in.readUnsignedByte();int len=in.readInt();if(len<0||len>8192)break;byte[] data=new byte[len];in.readFully(data);if(type==1){play(data);if(relayMode){for(Client downstream:clients)downstream.send(type,data);for(BluetoothClient downstream:bluetoothClients)downstream.send(type,data);}} else if(type==2){startSchoolBellLocal();if(relayMode){for(Client downstream:clients)downstream.send(type,data);for(BluetoothClient downstream:bluetoothClients)downstream.send(type,data);}} else if(type==3){stopSchoolBellLocal();if(relayMode){for(Client downstream:clients)downstream.send(type,data);for(BluetoothClient downstream:bluetoothClients)downstream.send(type,data);}} else if(type==4){ runOnUiThread(() -> showIncomingVideoInvite(null)); } else if(type==5){ runOnUiThread(() -> launchVideoCall(false,connectedHostIp)); }
+                int type=in.readUnsignedByte();int len=in.readInt();if(len<0||len>8192)break;byte[] data=new byte[len];in.readFully(data);if(type==1){play(data);if(relayMode){for(Client downstream:clients)downstream.send(type,data);for(BluetoothClient downstream:bluetoothClients)downstream.send(type,data);}} else if(type==2){startSchoolBellLocal();if(relayMode){for(Client downstream:clients)downstream.send(type,data);for(BluetoothClient downstream:bluetoothClients)downstream.send(type,data);}} else if(type==3){stopSchoolBellLocal();if(relayMode){for(Client downstream:clients)downstream.send(type,data);for(BluetoothClient downstream:bluetoothClients)downstream.send(type,data);}} else if(type==4){ if(relayMode){ Client target=videoRequester; if(target!=null)target.send(4,data); else for(Client downstream:clients)downstream.send(4,data); } else { runOnUiThread(() -> showIncomingVideoInvite(null)); } } else if(type==5){ if(relayMode){ Client target=videoRequester; if(target!=null){target.send(5,data);videoRequester=null;} } else { runOnUiThread(() -> launchVideoCall(false,connectedHostIp)); } }
             }
         }catch(Exception ignored){}finally{
             if(relayMode){setStatus("Relay upstream disconnected. Closing relay links.");disconnectAll();}
             else if(!hosting){connected=false;handsFree=false;talking=false;stopService(new Intent(this, WalkieBackgroundService.class));stopSchoolBellLocal();setStatus("Disconnected from host.");runOnUiThread(()->{talkBtn.setEnabled(false);handsFreeBtn.setEnabled(false);handsFreeBtn.setText("🎙 HANDS-FREE: OFF");bellBtn.setEnabled(false);musicBtn.setEnabled(false);hostBtn.setEnabled(true);});}
         }
     }
+    /**
+     * Wi-Fi relay video bridge. The existing VideoCallActivity protocol is a
+     * bidirectional TCP stream on port 45456, so the relay copies bytes without
+     * decoding or changing H.264 packets. This is intentionally Wi-Fi-only;
+     * Bluetooth RFCOMM is not used as a high-bandwidth video transport.
+     */
+    void startVideoRelayProxy(String upstreamIp){
+        if(!relayMode || upstreamIp==null || upstreamIp.isEmpty())return;
+        new Thread(()->{
+            try{
+                ServerSocket listener=new ServerSocket();
+                listener.setReuseAddress(true);
+                listener.bind(new InetSocketAddress(VIDEO_RELAY_PORT));
+                videoRelayServerSocket=listener;
+                setStatus("Wi-Fi relay ready: audio + video bridge active.");
+                while(relayMode && !listener.isClosed()){
+                    Socket downstream=listener.accept();
+                    downstream.setTcpNoDelay(true);
+                    new Thread(()->bridgeVideoConnection(downstream,upstreamIp),"video-relay-bridge").start();
+                }
+            }catch(Exception e){
+                if(relayMode)setStatus("Video relay unavailable: "+(e.getMessage()==null?"port 45456 busy":e.getMessage()));
+            }
+        },"video-relay-listener").start();
+    }
+
+    void bridgeVideoConnection(Socket downstream,String upstreamIp){
+        Socket upstream=null;
+        try{
+            upstream=new Socket();
+            upstream.connect(new InetSocketAddress(upstreamIp,VIDEO_RELAY_PORT),7000);
+            upstream.setTcpNoDelay(true);
+            final Socket up=upstream;
+            Thread downToUp=new Thread(()->copyVideoBytes(downstream,up),"video-relay-upstream-copy");
+            Thread upToDown=new Thread(()->copyVideoBytes(up,downstream),"video-relay-downstream-copy");
+            downToUp.start();upToDown.start();
+            downToUp.join();
+            try{up.close();}catch(Exception ignored){}
+            try{downstream.close();}catch(Exception ignored){}
+            upToDown.join(1000);
+        }catch(Exception e){
+            setStatus("Video bridge connection failed. Check upstream Host Wi-Fi.");
+        }finally{
+            try{downstream.close();}catch(Exception ignored){}
+            if(upstream!=null)try{upstream.close();}catch(Exception ignored){}
+        }
+    }
+
+    void copyVideoBytes(Socket from,Socket to){
+        byte[] buffer=new byte[16*1024];
+        try{
+            InputStream in=from.getInputStream();OutputStream out=to.getOutputStream();
+            int n;while(relayMode && (n=in.read(buffer))!=-1){out.write(buffer,0,n);out.flush();}
+        }catch(Exception ignored){}
+        finally{try{to.shutdownOutput();}catch(Exception ignored){}}
+    }
+
     void toggleHandsFree(){
         if(handsFree){handsFree=false;talking=false;stopService(new Intent(this, WalkieBackgroundService.class));handsFreeBtn.setText("🎙 HANDS-FREE: OFF");setStatus("Hands-free बन्द भयो। बोल्न HOLD TO TALK थिचिराख्नुहोस्।");return;}
         if(!connected&&!hosting){setStatus("पहिले एउटै Wi-Fi/Hotspot मा जोडिनुहोस् र Host खोज्नुहोस्।");return;}
@@ -654,12 +750,20 @@ public class MainActivity extends Activity {
             setStatus("Video call का लागि Camera permission दिनुहोस्, त्यसपछि फेरि VIDEO CALL थिच्नुहोस्।");
             return;
         }
-        if(hosting){
-            // Host opens the video listener first, then sends an incoming-call invitation.
+        if(hosting && !relayMode){
+            // Main Host opens the video listener and sends an incoming-call invitation.
             for(Client c:clients)c.send(4,new byte[]{1});
             for(BluetoothClient c:bluetoothClients)c.send(4,new byte[]{1});
             launchVideoCall(true, getLocalIp());
-        } else {
+        } else if(relayMode && clientOut!=null){
+            // A Wi-Fi relay user asks the Main Host; the relay remembers this caller
+            // so the Host's acceptance is returned to the correct downstream phone.
+            Client requester=clients.isEmpty()?null:clients.get(0);
+            if(requester!=null)videoRequester=requester;
+            try{synchronized(writeLock){clientOut.writeByte(4);clientOut.writeInt(1);clientOut.writeByte(1);clientOut.flush();}}
+            catch(Exception e){setStatus("Video call request failed through relay.");return;}
+            setStatus("Video call request sent through Wi-Fi relay to Main Host.");
+        } else if(!hosting) {
             // A client asks the host to initiate a call; host accepts and opens its video listener.
             if(clientOut!=null){try{synchronized(writeLock){clientOut.writeByte(4);clientOut.writeInt(1);clientOut.writeByte(1);clientOut.flush();}}catch(Exception e){setStatus("Video call request failed.");return;}}
             setStatus("Video Call request sent to host. Please wait for acceptance.");
@@ -678,7 +782,7 @@ public class MainActivity extends Activity {
                 if(hosting) {
                     if(source!=null) source.send(5,new byte[]{1});
                     launchVideoCall(true,getLocalIp());
-                } else launchVideoCall(false,connectedHostIp);
+                } else launchVideoCall(false,relayMode?getLocalIp():connectedHostIp);
             })
             .setNegativeButton("REJECT", (d,w) -> setStatus("Video call rejected."))
             .show();
@@ -850,6 +954,8 @@ public class MainActivity extends Activity {
         stopService(new Intent(this, WalkieBackgroundService.class));
         stopSchoolBellLocal();
         try{if(serverSocket!=null)serverSocket.close();}catch(Exception ignored){}
+        try{if(videoRelayServerSocket!=null)videoRelayServerSocket.close();}catch(Exception ignored){}
+        videoRequester=null;
         try{if(clientSocket!=null)clientSocket.close();}catch(Exception ignored){}
         try{if(bluetoothUpstreamSocket!=null)bluetoothUpstreamSocket.close();}catch(Exception ignored){}
         try{if(bluetoothServerSocket!=null)bluetoothServerSocket.close();}catch(Exception ignored){}
