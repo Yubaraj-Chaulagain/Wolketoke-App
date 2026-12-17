@@ -206,9 +206,21 @@ public class MainActivity extends Activity {
         Button hotspotSettingsBtn=button("📶 OPEN HOTSPOT SETTINGS");
         root.addView(hotspotSettingsBtn,params());
         hotspotSettingsBtn.setOnClickListener(v->{
-            try { startActivity(new Intent(android.provider.Settings.ACTION_TETHER_SETTINGS)); }
-            catch(Exception e) { try { startActivity(new Intent(android.provider.Settings.ACTION_WIFI_SETTINGS)); }
-                catch(Exception ignored) { setStatus("Hotspot Settings खोल्न सकेन। फोनको Settings बाट Hotspot खोल्नुहोस्।"); } }
+            try {
+                // ACTION_TETHER_SETTINGS is not a public SDK constant.
+                // Use the settings action string, then fall back to Wi-Fi settings.
+                startActivity(new Intent("android.settings.TETHER_SETTINGS"));
+            } catch (Exception e) {
+                try {
+                    startActivity(new Intent(android.provider.Settings.ACTION_WIFI_SETTINGS));
+                } catch (Exception ignored) {
+                    try {
+                        startActivity(new Intent(android.provider.Settings.ACTION_SETTINGS));
+                    } catch (Exception ignoredAgain) {
+                        setStatus("Hotspot Settings खोल्न सकेन। फोनको Settings बाट Hotspot खोल्नुहोस्।");
+                    }
+                }
+            }
         });
         bluetoothRelayBtn.setOnClickListener(v->{
             String mac=relayBluetoothInput.getText().toString().trim().toUpperCase(Locale.US);
